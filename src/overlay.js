@@ -3,6 +3,8 @@
 //    scale, or at the pane's left edge when chosen in settings);
 //  - dock: bottom-left corner, icon buttons: R/R toggle, long/short, entry to price, reset levels,
 //    Qty → order form, settings, close;
+//  - ears: TP / SL tabs above and below the Entry label while those levels sit on the entry
+//    (↺ puts them there) and their own labels are hidden under it; dragging one moves its line;
 //  - tip: hover tooltip, the only place the buttons are explained.
 (function () {
   'use strict';
@@ -17,6 +19,10 @@
   const EDGE_PAD = 14;      // keep the pill this far inside the pane
   const TIP_DELAY_MS = 350; // hover this long before the first tooltip; moving on to the next is instant
   const TIP_GRACE_MS = 120; // the tip outlives mouseleave this long, so the pointer can reach a neighbour
+  const LABEL_HALF_H = 11;  // half a line label's height (lines.js BODY_HALF_H)
+  const EAR_W = 30;         // matches styles.js
+  const EAR_H = 13;
+  const EAR_INSET = 4;      // from the Entry label's outer end (the one at the pane's edge)
   // State classes are prefixed: TradingView has global rules like .show{display:block!important}.
   const VIS = 'rr-visible';
   const ON = 'rr-on';
@@ -103,7 +109,7 @@
   }
 
   class Overlay {
-    // h: { onToggle, onStep(dir, fine), onQty(n), onSide, onPrice, onReset, resetInfo() -> text,
+    // h: { onToggle, onStep(dir, fine), onQty(n), onSide, onPrice, onReset, onEar(name, y, final),
     //      onForm, onClose, onSettings(patch) }
     constructor(doc, h) {
       this.doc = doc;
@@ -138,13 +144,12 @@
       dock.append(this.toggle, this.ctrls);
       isolate(dock);
       this.setTip(this.toggle, 'R/R — показать / убрать инструмент\nAlt+Shift+R или значок расширения в панели Chrome');
-      this.setTip(this.btnPrice, 'Вход — на текущую цену\nSL и TP остаются на своих уровнях');
-      // Read at hover time: shows this ticker's ATR.
-      this.setTip(this.btnReset, () => 'Сбросить уровни по ATR\nЗабыть сохранённые Entry / SL / TP этого тикера и поставить'
-        + ' их заново от текущей цены.\n' + h.resetInfo());
+      this.setTip(this.btnPrice, 'Вход — на текущую цену\nВытянутые SL и TP остаются на своих уровнях, стоящие на входе едут с ним');
+      this.setTip(this.btnReset, 'SL и TP — на вход\nSL и TP встают на линию входа, где бы он ни стоял.'
+        + ' Дальше вытягивайте их за ушки TP / SL над и под подписью входа.');
       this.setTip(this.btnForm, `Qty в форму ордера ${site.name}\nОрдер не отправляется: Buy / Sell жмёте сами`);
       this.setTip(this.sum, 'Линия за видимой шкалой\nP&L на её уровне');
-      this.setTip(this.btnGear, 'Настройки\nШаг Qty, SL в ATR, TP в R:R, период ATR, подписи слева / справа');
+      this.setTip(this.btnGear, 'Настройки\nШаг Qty, подписи слева / справа');
       this.setTip(this.btnClose, 'Убрать инструмент\nТо же, что крестик на линии Entry');
 
       // Pill on the Entry line: the ±step buttons the tool is about
@@ -158,6 +163,21 @@
       this.btnPlus = el(doc, 'button', 'rr-plus', '', `Увеличить Qty (${fineTxt})`);
       pill.append(this.btnPlus, this.qty, this.btnMinus); // stacked: more on top, less below
       isolate(pill);
+
+      // Ears: which level each one pulls is set every frame by placeEars().
+      this.ears = {};
+      this.earSpots = {}; // dir -> { name, y } as last placed
+      this.drag = null;   // { dir, name, id, y0, from, y } while an ear is held
+      for (const dir of ['up', 'down']) {
+        const ear = el(doc, 'div', 'utexrr-ear rr-' + dir);
+        isolate(ear);
+        ear.addEventListener('pointerdown', (e) => this.earDown(dir, e));
+        ear.addEventListener('pointermove', (e) => this.earMove(e));
+        for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+          ear.addEventListener(t, (e) => this.earUp(e));
+        }
+        this.ears[dir] = ear;
+      }
 
       this.toggle.addEventListener('click', () => h.onToggle());
       this.btnMinus.addEventListener('click', (e) => h.onStep(-1, e.shiftKey));
@@ -188,10 +208,8 @@
         pop.appendChild(row);
         return inp;
       };
-      this.inStep = field(site.perTicker ? 'Шаг Qty (эта пара)' : 'Шаг Qty', site.qtyDecimals > 0 ? 'any' : '1');
-      this.inSlAtr = field('SL, × ATR', '0.1');
-      this.inRr = field('TP, × риск (R:R)', '0.5');
-      this.inAtrDays = field('ATR, дней', '1');
+      this.inStep = field('Шаг Qty (этот тикер)', site.qtyDecimals > 0 ? 'any' : '1');
+      if (site.minStep) this.inStep.min = String(site.minStep); // the controller clamps it too
       // Where the line labels and the pill sit; applied on OK like the rest.
       const sideRow = el(doc, 'div', 'rr-row', 'Подписи линий');
       const seg = el(doc, 'span', 'rr-seg');
@@ -214,9 +232,10 @@
       this.inSpace.title = 'При включении инструмента сдвигать график так, чтобы подписи линий не закрывали свечи';
       spaceRow.prepend(this.inSpace);
       pop.appendChild(spaceRow);
-      pop.appendChild(el(doc, 'div', 'rr-hint', 'На новом тикере SL — на N × ATR от входа (средний диапазон дневных свечей за закрытые дни), TP — на R:R × риск.'
-        + ' Передвинутые Entry / SL / TP и сторона запоминаются для тикера как есть, кнопка ↺ в доке возвращает их к ATR.'
-        + (site.perTicker ? ' Qty и шаг запоминаются для каждой пары отдельно.' : '')));
+      pop.appendChild(el(doc, 'div', 'rr-hint', 'На новом тикере SL и TP стоят на входе: вытягивайте их за ушки.'
+        + ' Передвинутые Entry / SL / TP и сторона запоминаются для тикера как есть, кнопка ↺ в доке ставит SL и TP на вход.'
+        + ' Qty и шаг запоминаются для каждого тикера отдельно'
+        + (site.minStep ? `, шаг — не меньше ${site.minStep}.` : '.')));
       const ok = el(doc, 'button', '', 'OK');
       ok.addEventListener('click', () => this.commitSettings());
       pop.appendChild(ok);
@@ -228,7 +247,72 @@
 
       this.toast_ = el(doc, 'div', 'utexrr-toast');
 
-      doc.body.append(this.dock, this.pill, this.pop, this.toast_, this.tip);
+      doc.body.append(this.dock, this.pill, this.ears.up, this.ears.down, this.pop, this.toast_, this.tip);
+    }
+
+    // Grabbed: the ear's level follows the pointer from where it is now, not jumping to it.
+    earDown(dir, e) {
+      const spot = this.earSpots[dir];
+      if (e.button !== 0 || !spot) return;
+      e.preventDefault();
+      this.drag = { dir, name: spot.name, id: e.pointerId, y0: e.clientY, from: spot.y, y: spot.y };
+      this.ears[dir].setPointerCapture(e.pointerId);
+      this.ears[dir].classList.add('rr-held');
+    }
+
+    earMove(e) {
+      const d = this.drag;
+      if (!d || e.pointerId !== d.id) return;
+      e.stopPropagation();
+      d.y = d.from + e.clientY - d.y0;
+      this.h.onEar(d.name, d.y, false);
+    }
+
+    // Released (or the capture is lost): the level is placed, unless the ear wasn't moved.
+    earUp(e) {
+      const d = this.drag;
+      if (!d || e.pointerId !== d.id) return;
+      e.stopPropagation();
+      this.drag = null;
+      this.ears[d.dir].classList.remove('rr-held');
+      if (d.y !== d.from) this.h.onEar(d.name, d.y, true);
+    }
+
+    // label: the Entry label box, yE: the entry's y; spots: { up, down: { name, y } }, the
+    // level each ear pulls and its line's y (pane px). left: labels at the pane's left edge.
+    // An ear shows while its level's label overlaps Entry's (can't be grabbed there) and while
+    // it is held. Returns the boxes of the ears shown (pane px), for placePill to avoid.
+    placeEars(rect, label, yE, left, spots) {
+      const shown = [];
+      for (const dir of ['up', 'down']) {
+        const ear = this.ears[dir];
+        const s = spots && spots[dir];
+        const held = !!this.drag && this.drag.dir === dir;
+        let show = !!(rect && label && s && s.y != null && yE != null);
+        let cy = 0;
+        if (show) {
+          // Just outside both labels, so it stays under the pointer while the line follows it.
+          const gap = LABEL_HALF_H + 1 + EAR_H / 2;
+          cy = dir === 'up' ? Math.min(yE, s.y) - gap : Math.max(yE, s.y) + gap;
+          show = held || (Math.abs(s.y - yE) < 2 * LABEL_HALF_H
+            && cy - EAR_H / 2 >= 0 && cy + EAR_H / 2 <= rect.height);
+        }
+        ear.classList.toggle(VIS, show);
+        this.earSpots[dir] = show ? s : null;
+        if (!show) continue;
+        if (ear.dataset.name !== s.name) {
+          ear.dataset.name = s.name;
+          ear.textContent = s.name === 'target' ? 'TP' : 'SL';
+          ear.classList.toggle('rr-tp', s.name === 'target');
+          ear.classList.toggle('rr-sl', s.name === 'stop');
+          ear.title = `Тяните, чтобы отвести ${ear.textContent} от входа`;
+        }
+        const x = Math.round(left ? label.left + EAR_INSET : label.right - EAR_INSET - EAR_W);
+        ear.style.left = rect.left + x + 'px';
+        ear.style.top = rect.top + Math.round(cy - EAR_H / 2) + 'px';
+        shown.push({ left: x, right: x + EAR_W, top: cy - EAR_H / 2, bottom: cy + EAR_H / 2 });
+      }
+      return shown;
     }
 
     // Hover tooltip of a dock button, shown above the dock: first line is the name, the rest
@@ -280,9 +364,6 @@
       if (show) this.hideTip();
       if (show && this.settings) {
         this.inStep.value = this.view.step;
-        this.inSlAtr.value = this.settings.slAtr;
-        this.inRr.value = this.settings.rr;
-        this.inAtrDays.value = this.settings.atrDays;
         this.inSpace.checked = this.settings.autoSpace !== false;
         this.pickLabelSide(this.settings.labelSide === 'left' ? 'left' : 'right');
       }
@@ -306,13 +387,7 @@
       };
       const patch = { autoSpace: this.inSpace.checked, labelSide: this.labelSide === 'left' ? 'left' : 'right' };
       const step = num(this.inStep, NS.site.qtyDecimals > 0 ? 1e-8 : 1);
-      const slAtr = num(this.inSlAtr, 0.05);
-      const rr = num(this.inRr, 0.1);
-      const days = num(this.inAtrDays, 1);
       if (step != null) patch.step = step; // controller rounds to the site's precision
-      if (slAtr != null) patch.slAtr = slAtr;
-      if (rr != null) patch.rr = rr;
-      if (days != null) patch.atrDays = Math.min(30, Math.round(days)); // atr.js loads 40 daily bars
       this.h.onSettings(patch);
       this.togglePop(false);
     }
@@ -324,7 +399,7 @@
       this.toggle.classList.toggle(ON, active);
       this.ctrls.classList.toggle(VIS, active);
       this.pill.classList.toggle(VIS, active);
-      if (!active) { this.togglePop(false); this.hideTip(); }
+      if (!active) { this.togglePop(false); this.hideTip(); this.placeEars(null); }
       if (this.btnMinus.textContent !== '−' + step) {
         this.btnMinus.textContent = '−' + step;
         this.btnPlus.textContent = '+' + step;
@@ -422,7 +497,9 @@
     destroy() {
       clearTimeout(this.toastTimer);
       clearTimeout(this.tipTimer);
-      for (const n of [this.style, this.dock, this.pill, this.pop, this.toast_, this.tip]) n.remove();
+      for (const n of [this.style, this.dock, this.pill, this.ears.up, this.ears.down, this.pop, this.toast_, this.tip]) {
+        n.remove();
+      }
     }
   }
 

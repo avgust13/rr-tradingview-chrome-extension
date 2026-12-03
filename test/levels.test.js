@@ -45,6 +45,7 @@ class Bridge {
   paneEl() { return {}; }
   paneRect() { return null; }
   priceToY() { return null; }
+  yToPrice(y) { return 200 - y; }
   subscribe(name, cb) { chart.loaded.push(cb); return () => {}; }
 }
 
@@ -59,18 +60,18 @@ class Overlay {
   update() {}
   placeDock() {}
   placePill() {}
+  placeEars() { return []; }
   setSummary() {}
   destroy() {}
   toast(msg) { toasts.push(msg); }
 }
 
 NS.calc = require('../src/calc.js');
-NS.site = { name: 'Test', qtyDecimals: 0, perTicker: false, fineStep: () => 1, stepValue: () => 10, base: () => null };
+NS.site = { name: 'Test', qtyDecimals: 0, minStep: 10, fineStep: () => 1, stepValue: () => 10, base: () => null };
 NS.bridge = { find: () => new Bridge(), Bridge };
 NS.Lines = Lines;
 NS.Overlay = Overlay;
 NS.orderForm = {};
-NS.atr = { value: () => 2, load: () => Promise.resolve(null), pending: () => false }; // ATR 2 everywhere
 
 // Opens the page (again): fresh settings.js and main.js over the same localStorage.
 function loadPage() {
@@ -101,10 +102,10 @@ const levels = () => {
 let n = 0;
 const t = (name, fn) => { fn(); n++; console.log('ok -', name); };
 
-t('untouched ticker: entry at the price, SL/TP from ATR', () => {
+t('untouched ticker: entry at the price, SL and TP on it', () => {
   loadPage();
   NS.toggle();
-  assert.deepEqual(levels(), { entry: 100, stop: 98, target: 106, side: 1 });
+  assert.deepEqual(levels(), { entry: 100, stop: 100, target: 100, side: 1 });
   assert.equal(state().auto, true);
 });
 
@@ -113,7 +114,7 @@ t('moved lines come back after a visit to another ticker', () => {
   drag('stop', 90);
   drag('target', 120);
   open('BBB', 50);
-  assert.deepEqual(levels(), { entry: 50, stop: 48, target: 56, side: 1 });
+  assert.deepEqual(levels(), { entry: 50, stop: 50, target: 50, side: 1 });
   assert.equal(state().auto, true);
   toasts.length = 0;
   open('AAA', 130);
@@ -140,12 +141,12 @@ t('the side is kept with the levels; untouched tickers get the side chosen last'
   ui.h.onSide(); // AAA: short, mirrored around the entry
   assert.deepEqual(levels(), { entry: 95, stop: 100, target: 70, side: -1 });
   open('BBB', 50);
-  assert.deepEqual(levels(), { entry: 50, stop: 52, target: 44, side: -1 });
-  ui.h.onSide(); // BBB still has the ATR levels: only the last chosen side changes
+  assert.deepEqual(levels(), { entry: 50, stop: 50, target: 50, side: -1 });
+  ui.h.onSide(); // BBB is untouched: only the last chosen side changes
   open('AAA', 130);
   assert.deepEqual(levels(), { entry: 95, stop: 100, target: 70, side: -1 });
   open('CCC', 10);
-  assert.deepEqual(levels(), { entry: 10, stop: 8, target: 16, side: 1 });
+  assert.deepEqual(levels(), { entry: 10, stop: 10, target: 10, side: 1 });
 });
 
 t('entry moved to the price by the button is remembered too', () => {
@@ -157,13 +158,30 @@ t('entry moved to the price by the button is remembered too', () => {
   assert.deepEqual(levels(), { entry: 130, stop: 100, target: 70, side: -1 });
 });
 
-t('Reset forgets the ticker', () => {
+t('Reset puts SL and TP on the entry, wherever it is, and remembers that', () => {
+  // AAA: entry 130 with the price at 140
   ui.h.onReset();
-  assert.deepEqual(levels(), { entry: 140, stop: 142, target: 134, side: -1 });
-  assert.equal(state().auto, true);
+  assert.deepEqual(levels(), { entry: 130, stop: 130, target: 130, side: -1 });
+  assert.equal(state().auto, false);
   open('BBB', 50);
   open('AAA', 150);
-  assert.deepEqual(levels(), { entry: 150, stop: 148, target: 156, side: 1 });
+  assert.deepEqual(levels(), { entry: 130, stop: 130, target: 130, side: -1 });
+});
+
+t('ears pull SL and TP out of the entry; the result is remembered', () => {
+  ui.h.onEar('target', 200 - 125, false); // the fake chart: price = 200 − y
+  ui.h.onEar('target', 200 - 120.004, true);
+  ui.h.onEar('stop', 200 - 133, true);
+  assert.deepEqual(levels(), { entry: 130, stop: 133, target: 120, side: -1 });
+  open('BBB', 50);
+  open('AAA', 150);
+  assert.deepEqual(levels(), { entry: 130, stop: 133, target: 120, side: -1 });
+  NS.toggle();
+  NS.toggle();
+  ui.h.onSide(); // long now: mirrored, then back onto the entry
+  assert.deepEqual(levels(), { entry: 130, stop: 127, target: 140, side: 1 });
+  ui.h.onReset();
+  assert.deepEqual(levels(), { entry: 130, stop: 130, target: 130, side: 1 });
 });
 
 t('ticker adjusted before 0.6: its SL/TP distances at the current price', () => {
@@ -187,7 +205,53 @@ t('levels saved in another tab survive a save in this one', () => {
   drag('stop', 45);
   const saved = JSON.parse(store[KEY]).levels;
   assert.deepEqual(saved.ZZZ, { entry: 5, stop: 4, target: 8, side: 1 });
-  assert.deepEqual(saved.BBB, { entry: 50, stop: 45, target: 56, side: 1 });
+  assert.deepEqual(saved.BBB, { entry: 50, stop: 45, target: 50, side: 1 });
+});
+
+t('SL / TP still on the entry go along with it; pulled-out ones stay', () => {
+  open('DDD', 20);
+  drag('entry', 22);
+  assert.deepEqual(levels(), { entry: 22, stop: 22, target: 22, side: 1 });
+  ui.h.onEar('target', 200 - 25, true);
+  drag('entry', 21);
+  assert.deepEqual(levels(), { entry: 21, stop: 21, target: 25, side: 1 });
+  ui.h.onPrice(); // the price is 20
+  assert.deepEqual(levels(), { entry: 20, stop: 20, target: 25, side: 1 });
+  open('EEE', 30);
+  chart.price = 31;
+  ui.h.onPrice(); // untouched: all three to the price, still opens at the price next time
+  assert.deepEqual(levels(), { entry: 31, stop: 31, target: 31, side: 1 });
+  assert.equal(state().auto, true);
+  open('BBB', 50);
+  open('EEE', 32);
+  assert.deepEqual(levels(), { entry: 32, stop: 32, target: 32, side: 1 });
+});
+
+t('UTEX: Qty and step kept per ticker, step at least 10; a new one: step 10, the Qty set last', () => {
+  const sized = () => [state().qty, state().step];
+  open('Q1', 10);
+  assert.deepEqual(sized(), [10, 10]);
+  ui.h.onQty(15);
+  ui.h.onSettings({ step: 50 });
+  open('Q2', 10);
+  assert.deepEqual(sized(), [15, 10]);
+  ui.h.onSettings({ step: 5 }); // below the minimum
+  ui.h.onQty(7);
+  assert.deepEqual(sized(), [7, 10]);
+  open('Q1', 10);
+  assert.deepEqual(sized(), [15, 50]);
+  open('Q2', 10);
+  assert.deepEqual(sized(), [7, 10]);
+  loadPage();
+  NS.toggle(); // the chart is still on Q2
+  assert.deepEqual(sized(), [7, 10]);
+});
+
+t('UTEX: a Qty saved before steps were per ticker keeps its Qty, step 10', () => {
+  const s = NS.settings;
+  s.save({ byTicker: Object.assign({}, s.load().byTicker, { OLDQ: { qty: 33 } }) });
+  open('OLDQ', 10);
+  assert.deepEqual([state().qty, state().step], [33, 10]);
 });
 
 NS.stop();

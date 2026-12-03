@@ -24,7 +24,10 @@
   const CANCEL_W = 20;
   const BODY_HALF_H = 11;
 
-  // name -> [color, line style]. Created in this order: Entry ends up on top.
+  // name -> [color, line style]. Created in this order: Entry ends up on top. A SL / TP that
+  // sits on the entry is removed (set() with hidden) and made again once pulled off it: drawn
+  // under Entry it shows through Entry's see-through label, and a see-through order line still
+  // puts a black price tag on the price scale.
   const SPECS = { target: [COLORS.target, 2], stop: [COLORS.stop, 2], entry: [COLORS.entry, 0] };
 
   function styleLine(l, color, style) {
@@ -56,22 +59,32 @@
       this.cache = {};   // what TradingView shows, per line
       this.want = {};    // what set() was asked last, per line: applied once the line exists
       this.lines = {};
+      this.making = {};  // name -> true while createOrderLine() hasn't handed the line back
+      this.chart = chart;
       this.h = handlers;
       this.measure = doc.createElement('canvas').getContext('2d');
       this.measure.font = FONT;
-      for (const name of Object.keys(SPECS)) {
-        const made = chart.createOrderLine();
-        // The Charting Library hands the line back; tradingview.com a Promise of it.
-        if (made && typeof made.then === 'function') {
-          made.then((l) => this.attach(name, l)).catch((e) => this.fail(e));
-        } else {
-          this.attach(name, made);
-        }
+      for (const name of Object.keys(SPECS)) this.make(name);
+    }
+
+    make(name) {
+      this.making[name] = true;
+      const made = this.chart.createOrderLine();
+      // The Charting Library hands the line back; tradingview.com a Promise of it.
+      if (made && typeof made.then === 'function') {
+        made.then((l) => this.attach(name, l)).catch((e) => this.fail(e));
+      } else {
+        this.attach(name, made);
       }
     }
 
     attach(name, l) {
-      if (this.gone) { try { l.remove(); } catch (e) { /* gone with the chart */ } return; }
+      this.making[name] = false;
+      // Hidden while it was on its way: not wanted after all.
+      if (this.gone || (this.want[name] && this.want[name].hidden)) {
+        try { l.remove(); } catch (e) { /* gone with the chart */ }
+        return;
+      }
       styleLine(l, ...SPECS[name]);
       l.onMoving(() => this.h.onMove(name, l.getPrice(), false));
       l.onMove(() => this.h.onMove(name, l.getPrice(), true));
@@ -88,11 +101,19 @@
       if (this.h.onFail) this.h.onFail(e);
     }
 
-    // Only calls into TradingView when something actually changed.
+    // Only calls into TradingView when something actually changed. props.hidden: no line at
+    // all (see SPECS), made again when it is shown.
     set(name, props) {
       this.want[name] = props;
       const l = this.lines[name];
-      if (!l) return; // still being created (tradingview.com)
+      if (props.hidden) {
+        if (l) this.drop(name);
+        return;
+      }
+      if (!l) {
+        if (!this.making[name] && !this.gone) this.make(name);
+        return; // still being created (tradingview.com)
+      }
       const { price, text, qty } = props;
       const c = this.cache[name] || (this.cache[name] = {});
       try {
@@ -102,6 +123,12 @@
       } catch (e) {
         this.broken = true; // TradingView dropped the line (e.g. chart reset)
       }
+    }
+
+    drop(name) {
+      try { this.lines[name].remove(); } catch (e) { /* already gone */ }
+      delete this.lines[name];
+      delete this.cache[name]; // no label to measure or avoid; a new line starts from scratch
     }
 
     // Label width in px as TradingView draws it, from the text set last.

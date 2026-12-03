@@ -3,15 +3,16 @@
   'use strict';
   const NS = (window.__utexRR = window.__utexRR || {});
   const KEY = 'utexRR.settings';
-  // Default SL/TP on a ticker the user hasn't adjusted: SL = slAtr × ATR(atrDays) of daily
-  // candles, TP = rr × that risk. levels: per ticker, the Entry / SL / TP prices and the side
-  // as the user left them (up to 0.5: only the SL/TP distances in % of entry).
+  // levels: per ticker, the Entry / SL / TP prices and the side as the user left them (up to
+  // 0.5: only the SL/TP distances in % of entry). A ticker without them opens at the price
+  // with SL and TP on the entry.
   // autoSpace: scroll the chart once on activation so the labels sit right of the last candle.
   // labelSide: 'right' — line labels and the ±Qty pill at the price scale; 'left' — at the
   // pane's left edge (autoSpace does nothing there).
-  // step/qty: used where sizing is global (UTEX); per-ticker sites keep them in byTicker.
+  // byTicker: Qty and its step per ticker. qty: the Qty set last, which a UTEX ticker not
+  // sized yet starts with.
   const DEFAULTS = {
-    step: 10, slAtr: 1, rr: 3, atrDays: 5, side: 1, qty: 10, autoSpace: true, labelSide: 'right',
+    side: 1, qty: 10, autoSpace: true, labelSide: 'right',
     byTicker: {}, levels: {},
   };
 
@@ -22,9 +23,9 @@
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { saved = {}; }
     cur = Object.assign({}, DEFAULTS, saved);
-    // Up to 0.4 SL/TP were one global % for every ticker; now they come from each ticker's ATR.
-    delete cur.slPct;
-    delete cur.tpPct;
+    // Old default SL/TP: one global % up to 0.4, multiples of the daily ATR in 0.5–0.7.
+    for (const k of ['slPct', 'tpPct', 'slAtr', 'rr', 'atrDays']) delete cur[k];
+    delete cur.step; // up to 0.7 one Qty step for every UTEX ticker
     return cur;
   }
 
@@ -34,21 +35,21 @@
     return cur;
   }
 
-  // Qty and its step: { qty, step }. Global on UTEX; per ticker on sites where units
-  // differ wildly between tickers (crypto). null = this ticker was never sized.
+  // Qty and its step as last set on this ticker: { qty, step }, on every site (0.01 BTC and
+  // 0.01 DOGE are different worlds, so are 10 shares of a $5 and a $500 stock). null = never
+  // sized here: main.js picks a start. step null: a UTEX entry made before steps were per ticker.
   function sizing(ticker) {
     const c = load();
-    if (!NS.site.perTicker) return { qty: c.qty, step: c.step };
     const t = ticker && c.byTicker && c.byTicker[ticker];
-    return t && t.qty > 0 && t.step > 0 ? { qty: t.qty, step: t.step } : null;
+    return t && t.qty > 0 ? { qty: t.qty, step: t.step > 0 ? t.step : null } : null;
   }
 
+  // Also keeps qty as the one set last (DEFAULTS.qty).
   function saveSizing(ticker, qty, step) {
-    if (!NS.site.perTicker) return save({ qty, step });
     if (!ticker) return load();
     const byTicker = Object.assign({}, load().byTicker);
     byTicker[ticker] = { qty, step };
-    return save({ byTicker });
+    return save({ qty, byTicker });
   }
 
   const isPrice = (v) => Number.isFinite(v) && v > 0;
@@ -76,18 +77,11 @@
     return d && d.slPct > 0 && d.tpPct > 0 ? { slPct: d.slPct, tpPct: d.tpPct } : null;
   }
 
-  function clearLevels(ticker) {
-    const levels = Object.assign({}, load().levels);
-    if (!(ticker in levels)) return load();
-    delete levels[ticker];
-    return save({ levels });
-  }
-
   // Another tab of this site saved: drop the cache, or this tab's next save would write its
   // old copy over that tab's levels.
   window.addEventListener('storage', (e) => {
     if (e.key === KEY || e.key === null) cur = null;
   });
 
-  NS.settings = { load, save, sizing, saveSizing, position, savePosition, distances, clearLevels, DEFAULTS };
+  NS.settings = { load, save, sizing, saveSizing, position, savePosition, distances, DEFAULTS };
 })();

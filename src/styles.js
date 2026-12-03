@@ -7,7 +7,7 @@
   const NS = (window.__utexRR = window.__utexRR || {});
 
   NS.CSS = `
-.utexrr-dock, .utexrr-pill, .utexrr-pop, .utexrr-toast, .utexrr-tip {
+.utexrr-dock, .utexrr-pill, .utexrr-ear, .utexrr-pop, .utexrr-toast, .utexrr-tip {
   position: fixed; z-index: 50; box-sizing: border-box;
   font: 600 12px/1 -apple-system, "Trebuchet MS", Roboto, Ubuntu, sans-serif;
   color: #d1d4dc; user-select: none; white-space: nowrap;
@@ -60,6 +60,19 @@
   background: #131722; border: 1px solid #434651; color: #fff; font: inherit;
 }
 .utexrr-pill input:focus { outline: none; border-color: #2962ff; }
+
+/* Ears: TP / SL tabs on the Entry label's top and bottom edge, dragged to pull the level out */
+.utexrr-ear {
+  display: none; width: 30px; height: 13px; align-items: center; justify-content: center;
+  font-size: 9px; letter-spacing: .3px; color: #fff; cursor: ns-resize; touch-action: none;
+  opacity: .85; transition: opacity .1s;
+}
+.utexrr-ear.rr-visible { display: flex; }
+.utexrr-ear:hover, .utexrr-ear.rr-held { opacity: 1; }
+.utexrr-ear.rr-up { border-radius: 5px 5px 0 0; }
+.utexrr-ear.rr-down { border-radius: 0 0 5px 5px; }
+.utexrr-ear.rr-tp { background: #089981; }
+.utexrr-ear.rr-sl { background: #f23645; }
 
 .utexrr-pop {
   display: none; padding: 8px; gap: 6px; flex-direction: column;

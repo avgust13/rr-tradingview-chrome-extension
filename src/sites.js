@@ -1,6 +1,6 @@
 // What differs between sites. The chart (TradingView Charting Library on the exchanges,
 // TradingView itself on tradingview.com), the lines and the overlay are shared; quantity
-// units, daily candles and the order form are per site.
+// units and the order form are per site.
 (function () {
   'use strict';
   const NS = (window.__utexRR = window.__utexRR || {});
@@ -25,16 +25,13 @@
       host: /(^|\.)utex\.io$/,
       qtyTitle: 'Количество акций',
       qtyDecimals: 0,              // whole shares
-      perTicker: false,            // one Qty and step for every ticker
+      minStep: 10,                 // ± at least 10 shares; a ticker not sized yet starts with it
       fineStep: () => 1,           // Shift+click, wheel, ↑/↓
-      stepValue: () => 10,         // unused: sizing is never missing on UTEX
+      stepValue: () => 10,         // unused: a ticker not sized yet starts at minStep
       base: slashBase,
       // LIMIT/MARKET/STOP tabs share these ids.
       qtyInput: (side) => document.getElementById(side > 0 ? 'BUYqty' : 'SELLqty'),
       formUnit: () => null,
-      // Daily candles for the ATR stop: [{ time (ms), open, high, low, close }].
-      // UTEX's datafeed keeps its state per resolution, so a 1D request is harmless.
-      dailyBars: (bridge, count) => bridge.dailyBars(count),
     },
     {
       id: 'bitfinex',
@@ -42,7 +39,6 @@
       host: /(^|\.)bitfinex\.com$/,
       qtyTitle: 'Количество в базовой валюте (BTC в BTC/USD)',
       qtyDecimals: 8,              // Bitfinex amounts go to 8 decimals
-      perTicker: true,             // 0.01 BTC and 0.01 DOGE are different worlds
       fineStep: (step) => step / 10,
       stepValue: quoteStepValue,
       base: slashBase,
@@ -55,17 +51,6 @@
         const m = label && label.textContent.trim().match(/\s(\S+)$/);
         return m ? m[1] : null;
       },
-      // Public candles API (CORS-open): newest first, [MTS, OPEN, CLOSE, HIGH, LOW, VOLUME].
-      // symbolInfo.ticker is the API pair ("BTCUSD", "DOGE:USD"). The datafeed is the fallback.
-      dailyBars: (bridge, count) => {
-        const si = bridge.symbolInfo();
-        if (!si || !si.ticker) return bridge.dailyBars(count);
-        const url = `https://api-pub.bitfinex.com/v2/candles/trade:1D:t${si.ticker}/hist?limit=${count}`;
-        return fetch(url)
-          .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
-          .then((rows) => rows.map(([time, open, close, high, low]) => ({ time, open, high, low, close })))
-          .catch(() => bridge.dailyBars(count));
-      },
     },
     {
       id: 'hyperliquid',
@@ -73,7 +58,6 @@
       host: /(^|\.)hyperliquid\.xyz$/,
       qtyTitle: 'Размер в базовой монете (BTC для BTC-USDC)',
       qtyDecimals: 8,              // upper bound; each coin's real precision is sizeDecimals()
-      perTicker: true,
       fineStep: (step) => step / 10,
       stepValue: () => 10,         // perps and spot are all quoted in USD stablecoins
       base: (ticker) => {
@@ -90,8 +74,6 @@
         const t = u && u.textContent.trim();
         return t || null;
       },
-      // Info API only, never the datafeed (see hyperliquid.js).
-      dailyBars: (bridge, count) => NS.hyperliquid.dailyBars(bridge.ticker(), count),
     },
     {
       // TradingView itself (www.tradingview.com/chart/): stocks, futures, forex and crypto from
@@ -101,7 +83,6 @@
       host: /(^|\.)tradingview\.com$/,
       qtyTitle: 'Количество: акции, контракты или монеты',
       qtyDecimals: 8,              // upper bound; per symbol in sizeDecimals()
-      perTicker: true,             // AAPL shares and BTC coins on one site
       fineStep: (step) => step / 10,
       stepValue: quoteStepValue,
       // Levels and Qty are kept per exchange: BINANCE:BTCUSDT and BYBIT:BTCUSDT are two tickers.
@@ -112,7 +93,6 @@
       // Right of the "TradingView" wordmark the chart draws in the pane's bottom-left corner.
       dockLeft: 176,
       // No qtyInput: the Qty → form button is not shown.
-      dailyBars: (bridge, count) => bridge.serverDailyBars(count),
     },
   ];
 

@@ -5,17 +5,15 @@
   if (NS.started) return;
   NS.started = true;
 
-  const { calc, settings, site, bridge: B, Lines, Overlay, orderForm, atr } = NS;
+  const { calc, settings, site, bridge: B, Lines, Overlay, orderForm } = NS;
   const BOOT_POLL_MS = 1000;
   const SYMBOL_FALLBACK_MS = 3000;
-  const ATR_WAIT_MS = 1500;   // after a symbol switch, hold the lines this long for the new ATR
-  const FALLBACK_SL_PCT = 2;  // default SL while (or if) the ticker has no daily candles
   // Qty decimals. Fixed per site, except where each coin has its own precision
   // (Hyperliquid): then it follows the ticker, see syncDecimals().
   let QD = site.qtyDecimals;
 
   const cfg = settings.load();
-  const sz0 = settings.sizing(null) || { qty: 1, step: 1 }; // per-ticker sites size on activation
+  const sz0 = settings.sizing(null) || { qty: 1, step: 1 }; // the ticker's own come on activation
   const S = {
     active: false,
     side: cfg.side === -1 ? -1 : 1,
@@ -25,10 +23,8 @@
     stop: null,
     target: null,
     ticker: null,
-    auto: true,        // SL/TP are the ATR defaults, not placed by the user on this ticker
-    waitAtr: null,     // ticker whose defaults went out with FALLBACK_SL_PCT, redone when ATR loads
+    auto: true,        // levels not placed by the user on this ticker: it opens at the price again
     rebuildAt: 0,      // >0: waiting for new symbol data, rebuild by this time at the latest
-    switchedAt: 0,     // when the symbol switch was noticed
     needSpace: false,  // make room for the labels right of the last candle on next frame
   };
 
@@ -48,7 +44,7 @@
   const clampQty = (q) => calc.stepQty(q, 0, fineStep(), QD);
 
   const minQty = () => Math.pow(10, -QD);
-  const clampStep = (s) => Math.max(calc.roundQty(s, QD), minQty());
+  const clampStep = (s) => Math.max(calc.roundQty(s, QD), minQty(), site.minStep || 0);
 
   // Picks up the current ticker's size precision. Returns true when it changed.
   // On Hyperliquid it comes from the API and may arrive after the tool is already on;
@@ -61,16 +57,20 @@
     return true;
   }
 
-  // Qty and step for the current ticker. On per-ticker sites a first-time pair gets a
-  // round step worth about $10 and Qty = 10 steps; one step if that alone is worth over
-  // $10,000 (an ES contract, a BRK.A share on tradingview.com).
+  // Qty and step for the current ticker, as last set there. A ticker not sized yet: on UTEX
+  // the minimum step (10 shares) and the Qty set last; elsewhere a round step worth about
+  // $10 and Qty = 10 steps, one step if that alone is worth over $10,000 (an ES contract,
+  // a BRK.A share on tradingview.com).
   function loadSizing(price) {
     S.ticker = ctx.bridge.ticker();
     syncDecimals();
     const sz = settings.sizing(S.ticker);
     if (sz) {
-      S.step = clampStep(sz.step);
+      S.step = clampStep(sz.step || 0);
       S.qty = clampQty(sz.qty);
+    } else if (site.minStep) {
+      S.step = clampStep(site.minStep);
+      S.qty = clampQty(settings.load().qty);
     } else {
       const unit = price * ctx.bridge.pointValue(); // money per 1 of Qty
       const small = site.stepValue(ctx.bridge.quote());
@@ -80,10 +80,9 @@
   }
 
   // A line was moved by the user: from now on this ticker opens with exactly these levels
-  // and this side, not at the current price with the ATR ones.
+  // and this side, not at the current price.
   function rememberLevels() {
     S.auto = false;
-    S.waitAtr = null;
     saveLevels();
   }
 
@@ -95,13 +94,12 @@
   }
 
   // Levels for S.ticker. Placed by the user there before: the same prices and side again,
-  // wherever the price is now. Otherwise entry at `price` (tick-rounded) with the ATR
-  // defaults. Returns true when the saved ones came back.
+  // wherever the price is now. Otherwise entry at `price` (tick-rounded) with SL and TP on it,
+  // as ↺ leaves them: the ears pull them out. Returns true when the saved ones came back.
   function placeLevels(price) {
     const p = settings.position(S.ticker);
     if (p) {
       S.auto = false;
-      S.waitAtr = null;
       S.side = p.side;
       S.entry = round(p.entry);
       S.stop = round(p.stop);
@@ -112,69 +110,23 @@
     S.side = settings.load().side === -1 ? -1 : 1;
     S.entry = price;
     const d = settings.distances(S.ticker); // adjusted before 0.6: only the distances are known
-    if (!d) { placeDefaults(); return false; }
-    S.auto = false;
-    S.waitAtr = null;
-    const lv = calc.levelsFromPct(price, S.side, d.slPct, d.tpPct, tick());
-    S.stop = lv.stop;
-    S.target = lv.target;
+    if (d) {
+      const lv = calc.levelsFromPct(price, S.side, d.slPct, d.tpPct, tick());
+      S.stop = lv.stop;
+      S.target = lv.target;
+      S.auto = false;
+    } else {
+      S.stop = price;
+      S.target = price;
+      S.auto = true;
+    }
     return false;
   }
 
   // Saved levels can be far from the current price, off the screen: say why nothing is at
   // the price and how to get the lines back there.
   function toastRestored() {
-    ctx.overlay.toast(`${S.ticker}: уровни восстановлены · ↺ — заново от цены`);
-  }
-
-  // SL = slAtr × daily ATR from the current entry, TP = rr × that risk. Until the daily
-  // candles are in, SL is FALLBACK_SL_PCT of entry and the levels are redone on arrival.
-  function placeDefaults() {
-    const c = settings.load();
-    const a = atr.value(S.ticker, c.atrDays);
-    const risk = a != null ? a * c.slAtr : S.entry * FALLBACK_SL_PCT / 100;
-    const lv = calc.levelsFromRisk(S.entry, S.side, risk, c.rr, tick());
-    S.stop = lv.stop;
-    S.target = lv.target;
-    S.auto = true;
-    if (a == null) waitForAtr(S.ticker);
-  }
-
-  function waitForAtr(tk) {
-    if (!tk || S.waitAtr === tk) return;
-    S.waitAtr = tk;
-    atr.load(tk, ctx.bridge).then(() => {
-      if (S.waitAtr !== tk) return;
-      S.waitAtr = null;
-      if (!ctx || !S.active || !S.auto || S.rebuildAt || S.ticker !== tk) return;
-      if (atr.value(tk, settings.load().atrDays) == null) {
-        ctx.overlay.toast(`Нет дневных свечей для ATR — SL ${FALLBACK_SL_PCT}% от входа`);
-      } else {
-        placeDefaults();
-      }
-    });
-  }
-
-  // Warm the ATR cache for the chart's symbol so activation places the ATR levels at once.
-  function prefetchAtr() {
-    const tk = ctx && ctx.bridge.ticker();
-    if (tk && !settings.position(tk) && !settings.distances(tk)) atr.load(tk, ctx.bridge);
-  }
-
-  // "SL 1×ATR(5) · TP 3R": the defaults, as the Reset tooltip and the toasts show them.
-  function defaultsText() {
-    const c = settings.load();
-    const n = (v) => String(+(+v).toFixed(2));
-    return `SL ${n(c.slAtr)}×ATR(${c.atrDays}) · TP ${n(c.rr)}R`;
-  }
-
-  // The ATR itself for the Reset tooltip: "ATR(5) 1,234.50 (1.84%)".
-  function atrText() {
-    const c = settings.load();
-    const a = S.ticker ? atr.value(S.ticker, c.atrDays) : null;
-    if (a == null) return `ATR(${c.atrDays}): нет данных`;
-    const pctTxt = S.entry ? ` (${calc.fmtNum(a / S.entry * 100, 2)}%)` : '';
-    return `ATR(${c.atrDays}) ${fmtPrice(a)}${pctTxt}`;
+    ctx.overlay.toast(`${S.ticker}: уровни восстановлены · прицел — вход к цене`);
   }
 
   function buildLines() {
@@ -200,7 +152,6 @@
     const price = ctx.bridge.lastPrice();
     if (price == null) { ctx.overlay.toast('Нет цены — график ещё грузится'); return; }
     loadSizing(price);
-    prefetchAtr(); // refreshes a stale cache; the levels use what is loaded
     const restored = placeLevels(round(price));
     try {
       buildLines();
@@ -231,10 +182,17 @@
   function onLineMove(name, price, final) {
     if (!Number.isFinite(price)) return;
     const p = round(price);
-    if (name === 'entry') S.entry = p;
+    if (name === 'entry') moveEntry(p);
     else if (name === 'stop') S.stop = p;
     else if (name === 'target') S.target = p;
     if (final) rememberLevels();
+  }
+
+  // A SL / TP still on the entry (not pulled out yet) goes along with it; placed ones stay.
+  function moveEntry(p) {
+    if (S.stop === S.entry) S.stop = p;
+    if (S.target === S.entry) S.target = p;
+    S.entry = p;
   }
 
   const overlayHandlers = {
@@ -254,29 +212,33 @@
       settings.save({ side: S.side });
       if (!S.auto) saveLevels(); // this ticker's own levels: remembered mirrored, with the new side
     },
-    // → Price: entry jumps to the current price, SL and TP stay where they are. Levels the
-    // user placed are remembered as they now stand; ATR defaults stay defaults.
+    // → Price: entry jumps to the current price, SL and TP pulled out of it stay where they
+    // are. Levels the user placed are remembered as they now stand; an untouched ticker
+    // stays untouched (opens at the price next time).
     onPrice() {
       const live = ctx.bridge.lastPrice();
       if (live == null || S.rebuildAt) return;
-      S.entry = round(live);
+      moveEntry(round(live));
       if (!S.auto) saveLevels();
     },
-    // Reset button: forget this ticker's saved levels, entry at the current price,
-    // SL/TP from ATR again.
+    // Reset button: SL and TP onto the entry line, wherever the entry is (above or below
+    // the price alike). From there they are pulled out by the ears, see placeControls().
+    // Remembered for the ticker like any placement by hand.
     onReset() {
-      const live = ctx.bridge.lastPrice();
-      if (S.rebuildAt || live == null || ctx.bridge.ticker() !== S.ticker) {
+      if (S.rebuildAt || S.entry == null || ctx.bridge.ticker() !== S.ticker) {
         ctx.overlay.toast('График переключается на другой тикер — подождите секунду');
         return;
       }
-      settings.clearLevels(S.ticker);
-      S.entry = round(live);
-      placeDefaults();
-      ctx.overlay.toast(`${defaultsText()} от ${fmtPrice(S.entry)}`);
+      S.stop = S.entry;
+      S.target = S.entry;
+      rememberLevels();
+      ctx.overlay.toast('SL и TP — на входе: вытягивайте их за ушки над и под подписью');
     },
-    // For the Reset button's tooltip, read on hover.
-    resetInfo: () => `${defaultsText()} · ${atrText()}`,
+    // An ear is being dragged: y is where its level's line goes, in pane px.
+    onEar(name, y, final) {
+      if (S.rebuildAt || !lines) return;
+      onLineMove(name, ctx.bridge.yToPrice(y), final);
+    },
     onForm() {
       // Qty belongs to S.ticker. Right after a symbol switch the chart is already on the new
       // one: don't hand the old coin's Qty to the new market (10000 DOGE → 10000 TSLA).
@@ -299,13 +261,9 @@
         delete patch.step;
         setQty(clampQty(S.qty));
       }
-      const c = settings.load();
-      const redo = ['slAtr', 'rr', 'atrDays'].some((k) => patch[k] != null && patch[k] !== c[k]);
       // Labels moved to the right: make room for them there, as on activation.
-      if (patch.labelSide === 'right' && c.labelSide !== 'right') S.needSpace = true;
+      if (patch.labelSide === 'right' && settings.load().labelSide !== 'right') S.needSpace = true;
       ctx.overlay.settings = settings.save(patch);
-      // New defaults apply right away where the levels are still the defaults.
-      if (redo && S.active && S.auto && !S.rebuildAt && S.entry != null) placeDefaults();
     },
   };
 
@@ -332,12 +290,15 @@
     const entryText = `${sideTxt} @ ${fmtPrice(S.entry)} · ${fmtMoney(r.value)}`
       + (r.live != null ? ` · P&L ${fmtMoney(r.live, true)}` : '');
     lines.set('entry', { price: S.entry, text: entryText, qty: fmtQty(S.qty) });
+    // On the entry (↺): not drawn under Entry's label, the ears stand in for them.
     lines.set('stop', {
+      hidden: S.stop === S.entry,
       price: S.stop,
       text: `SL ${fmtPrice(S.stop)} (${calc.fmtPct(r.atStopPct)})`,
       qty: fmtMoney(r.atStop, true),
     });
     lines.set('target', {
+      hidden: S.target === S.entry,
       price: S.target,
       text: `TP ${fmtPrice(S.target)} (${calc.fmtPct(r.atTargetPct)})` + (r.rr != null ? ` · R:R ${r.rr.toFixed(2)}` : ''),
       qty: fmtMoney(r.atTarget, true),
@@ -357,8 +318,6 @@
     else if (tk && !S.rebuildAt && tk !== S.ticker) {
       if (lines) { lines.remove(); lines = null; }
       S.rebuildAt = now + SYMBOL_FALLBACK_MS;
-      S.switchedAt = now;
-      prefetchAtr(); // the new ticker's default SL
     }
 
     if (S.rebuildAt) {
@@ -395,7 +354,10 @@
       if (off(yT)) parts.push({ cls: 'gain', text: 'TP ' + fmtMoney(r.atTarget, true) });
       ctx.overlay.setSummary(parts);
     }
-    if (!rect || !lines) return ctx.overlay.placePill(rect, yE);
+    if (!rect || !lines) {
+      ctx.overlay.placeEars(null);
+      return ctx.overlay.placePill(rect, yE);
+    }
     const left = settings.load().labelSide === 'left';
     lines.place(rect.width, left);
     const boxes = [
@@ -404,8 +366,15 @@
       lines.bodyBox('target', rect.width, yT),
     ];
     if (S.needSpace) makeRoomForLabels(rect, boxes);
+    // SL / TP on (or right next to) the entry hide their labels under Entry's: ears above and
+    // below the Entry label pull them out. Above: TP for a long, SL for a short.
+    const up = S.side > 0 ? 'target' : 'stop';
+    const down = S.side > 0 ? 'stop' : 'target';
+    const yOf = { stop: yS, target: yT };
+    const ears = ctx.overlay.placeEars(rect, boxes[0], yE, left,
+      { up: { name: up, y: yOf[up] }, down: { name: down, y: yOf[down] } });
     // On the left the labels are over history candles anyway: no empty zone to prefer.
-    ctx.overlay.placePill(rect, yE, boxes[0], boxes, left ? null : br.freeZoneX(), left);
+    ctx.overlay.placePill(rect, yE, boxes[0], boxes.concat(ears), left ? null : br.freeZoneX(), left);
   }
 
   // Once per placement: scroll the chart so the labels (at the price scale) sit in the
@@ -424,11 +393,6 @@
     const price = ctx.bridge.lastPrice();
     S.rebuildAt = 0;
     if (price == null) { S.rebuildAt = Date.now() + 500; return; }
-    // Give the new ticker's ATR a moment, so SL/TP don't jump right after appearing.
-    if (atr.pending(ctx.bridge.ticker()) && Date.now() - S.switchedAt < ATR_WAIT_MS) {
-      S.rebuildAt = Date.now() + 100;
-      return;
-    }
     loadSizing(price);
     const restored = placeLevels(round(price));
     try { buildLines(); } catch (e) { S.rebuildAt = Date.now() + 500; return; }
@@ -460,12 +424,9 @@
     ctx = { bridge, overlay, unsubs: [] };
 
     // New data after a symbol change: rebuild right away instead of waiting for the fallback.
-    // Also fires on symbol switches while the tool is off: warm that ticker's ATR.
     ctx.unsubs.push(bridge.subscribe('onDataLoaded', () => {
       if (S.active && S.rebuildAt) S.rebuildAt = Date.now();
-      prefetchAtr();
     }));
-    prefetchAtr();
 
     // Keys pressed inside the chart iframe. On tradingview.com the chart is this page, where
     // the document listener below already has them.
